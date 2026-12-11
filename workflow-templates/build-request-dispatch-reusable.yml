@@ -352,3 +352,104 @@ jobs:
 
           git commit -m "Add self-service CI workflows (issue #${ISSUE_NUMBER})"
           git push origin "$branch"
+
+
+  update-helix-request:
+    needs: [parse-issue, create-helix-request, commit-generated-workflows]
+    runs-on: ubuntu-latest-sce-onprem
+    steps:
+      - name: Extract SRInstanceId from Request URL
+        id: extract-instance
+        env:
+          REQUEST_URL: ${{ needs.create-helix-request.outputs.request_url }}
+          HELIX_USERNAME: ${{ vars.HELIX_USERNAME }}
+          HELIX_PASSWORD: ${{ secrets.HELIX_PASSWORD }}
+        run: |
+          set -euo pipefail
+          # Extract the TitleInstanceID from the Request URL using the API endpoint format
+          # GET https://itsm-uat-restapi.sce.com/api/arsys/v1/entry/SRM:RequestInterface_Create/00000000035036629
+          # Response contains "TitleInstanceID" field
+          echo "Request URL is $REQUEST_URL"
+          sr_id=$(echo "$REQUEST_URL" | sed 's|.*/||')
+          # Log in to get a JWT for the Helix REST API
+          login_file=$(mktemp)
+          login_code=$(curl -sS --location -o "$login_file" -w '%{http_code}' \
+            "https://itsm-uat-restapi.sce.com/api/jwt/login" \
+            --header "Content-Type: application/x-www-form-urlencoded" \
+            -u "${HELIX_USERNAME}:${HELIX_PASSWORD}" \
+            --data-urlencode "username=${HELIX_USERNAME}" \
+            --data-urlencode "password=${HELIX_PASSWORD}")
+          if [ "$login_code" != "200" ]; then
+            echo "::error::Helix JWT login returned HTTP ${login_code}"
+            cat "$login_file"
+            exit 1
+          fi
+          jwt=$(cat "$login_file")
+          echo "::add-mask::${jwt}"
+          response_file=$(mktemp)
+          http_code=$(curl -sS --location -o "$response_file" -w '%{http_code}' \
+            --header "Cookie: AR-JWT=${jwt}" \
+            "https://itsm-uat-restapi.sce.com/api/arsys/v1/entry/SRM:RequestInterface_Create/${sr_id}")
+          if [ "$http_code" != "200" ]; then
+            echo "::error::Helix GET returned HTTP ${http_code}"
+            cat "$response_file"
+            exit 1
+          fi
+          instance_id=$(jq -r '.values.InstanceId' < "$response_file")
+          sr_request_number=$(jq -r '.values["Request Number"]' < "$response_file")
+          echo "Instance ID is $instance_id"
+          echo "Service Request Number is $sr_request_number"
+          printf 'helix_jwt=%s\n' "$jwt" >> "$GITHUB_OUTPUT"
+          printf 'sr_instance_id=%s\n' "$instance_id" >> "$GITHUB_OUTPUT"
+          printf 'sr_request_number=%s\n' "$sr_request_number" >> "$GITHUB_OUTPUT"
+      - name: Prepare update payload
+        id: payload
+        env:
+          SUBMITTER: ${{ github.event.issue.user.login }}
+          RUN_ID: ${{ github.run_id }}
+          REPOSITORY: ${{ github.repository }}
+          SERVER_URL: ${{ github.server_url }}
+        run: |
+          set -euo pipefail
+          # Determine workflow status - check if all previous jobs succeeded
+          if [ "${{ job.status }}" == "success" ]; then
+            status="passed"
+          else
+            status="failed"
+          fi
+          summary="Run #${{ github.run_id }} ($status)"
+          # Build the values JSON object
+          values=$(jq -cn \
+            --arg submitter "$SUBMITTER" \
+            --arg summary "$summary" \
+            '{
+              "Submitter": $submitter,
+              "Summary": $summary,
+              "WorkInfoType": "General Information",
+              "SRWorkInfoType": "0"
+            }')
+          printf 'payload=%s\n' "$values" >> "$GITHUB_OUTPUT"
+      - name: Update Helix request
+        env:
+          SR_INSTANCE_ID: ${{ steps.extract-instance.outputs.sr_instance_id }}
+          SR_REQUEST_NUMBER: ${{ steps.extract-instance.outputs.sr_request_number }}
+          HELIX_JWT: ${{ steps.extract-instance.outputs.helix_jwt }}
+          PAYLOAD: ${{ steps.payload.outputs.payload }}
+        run: |
+          set -euo pipefail
+          update_body=$(jq -cn \
+            --argjson values "$(echo "$PAYLOAD" | jq -c .)" \
+            --arg sr_instance_id "$SR_INSTANCE_ID" \
+            --arg sr_request_number "$SR_REQUEST_NUMBER" \
+            '{
+              "values": ($values + {
+                "SRInstanceId": $sr_instance_id,
+                "SR_RequestNumber": $sr_request_number
+              })
+            }')
+          echo "Helix update body:"
+          echo "$update_body" | jq .
+          curl --location 'https://itsm-uat-restapi.sce.com/api/arsys/v1/entry/SRM:WorkInfo' \
+            --header "Cookie: AR-JWT=$HELIX_JWT" \
+            --header 'Content-Type: application/json' \
+            -d "$update_body"
