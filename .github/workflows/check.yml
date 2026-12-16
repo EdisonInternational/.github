@@ -1,0 +1,25 @@
+# Run Checks
+# 
+name: Check
+
+on:
+  workflow_dispatch:
+  pull_request:
+
+permissions:
+  contents: read
+  actions: read
+  checks: write
+
+jobs:
+  #
+  # Run SonarQube scan (non-prod)
+  #
+  check-sonar:
+    uses:  EdisonInternational/actions/.github/workflows/check-sonar-generic.yml@v2
+    with:
+      PROJECT: "."
+      QUALITY_GATE_CHECK: true
+      STRICT: true
+      SONAR_ADDITIONAL_ARGS: -Dsonar.qualitygate.timeout=900
+    secrets: inherit
